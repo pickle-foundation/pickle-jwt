@@ -1,5 +1,5 @@
 [package]
-name = "vilnisgrinbergs2000/pickle-jwt"
+name = "pickle-foundation/pickle-jwt"
 version = "0.1.0"
 description = "HMAC-signed JSON Web Tokens for PickleScript (HS256, HS384, HS512) with claim validation."
 authors = ["Vilnis Grinbergs"]

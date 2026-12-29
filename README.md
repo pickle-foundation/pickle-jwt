@@ -3,7 +3,7 @@
 HMAC-signed JSON Web Tokens for [PickleScript](https://picklescript.xyz):
 HS256, HS384 and HS512, claim validation, and no algorithm confusion.
 
-- **Package:** `vilnisgrinbergs2000/pickle-jwt`
+- **Package:** `pickle-foundation/pickle-jwt`
 - **Version:** 0.1.0
 - **License:** MIT
 - **Toolchain:** PickleScript 0.4.2 or newer (`pickle 0.4.2`)
@@ -11,7 +11,7 @@ HS256, HS384 and HS512, claim validation, and no algorithm confusion.
 ## Install
 
 ```sh
-pklc add vilnisgrinbergs2000/pickle-jwt
+pklc add pickle-foundation/pickle-jwt
 ```
 
 ## Quick start
