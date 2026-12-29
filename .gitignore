@@ -1,0 +1,8 @@
+# PickleScript package cache, lock metadata and builds
+.pickle/
+dist/
+*.exe
+
+# Local environment overrides
+.env
+.env.local

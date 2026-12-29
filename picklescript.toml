@@ -1,0 +1,24 @@
+[package]
+name = "vilnisgrinbergs2000/pickle-jwt"
+version = "0.1.0"
+description = "HMAC-signed JSON Web Tokens for PickleScript (HS256, HS384, HS512) with claim validation."
+authors = ["Vilnis Grinbergs"]
+license = "MIT"
+repository = "https://github.com/pickle-foundation/pickle-jwt"
+keywords = ["jwt", "token", "auth", "hmac", "json"]
+
+[paths]
+packages = ".pickle/packages"
+cache = ".pickle/cache"
+registry = ".pickle/registry"
+
+[registry]
+default = "https://picklescript.xyz/api"
+public_keys = ["3f75b907a8c0d524c1f6f4d07a71633a624c1b332e5234724984e4c06cc0edd3"]
+
+[workspace]
+members = [
+    { name = "pickle_jwt", path = "src" },
+]
+
+[dependencies]

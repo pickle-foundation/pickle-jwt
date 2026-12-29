@@ -1,0 +1,293 @@
+module pickle_jwt
+
+// HMAC-signed JSON Web Tokens (RFC 7519) for PickleScript.
+//
+// Only the HMAC family is implemented: HS256, HS384, HS512. The caller always
+// passes the algorithm it expects, so a token cannot choose its own algorithm
+// (the "alg: none" and algorithm-confusion attacks). Signatures are compared
+// with the standard library's constant-time comparison.
+//
+// The `exp` and `nbf` claims are validated when present. Everything else (iss,
+// aud, scope, roles) is application policy; helpers for issuer and audience
+// matching are provided because they are easy to get wrong.
+//
+// This package signs and verifies tokens. It does not encrypt them: the
+// payload is base64url, readable by anyone holding the token. Never put a
+// secret in a JWT payload.
+
+import { hmacSha256, hmacSha384, hmacSha512, constantTimeEquals } from std.crypto
+import { encodeUrl, decodeUrl } from std.encoding.base64
+import { Json, parse, stringify } from std.json
+import { unixMillis } from std.time
+
+/// Tokens above this size are rejected before any decoding work.
+const MAX_TOKEN_BYTES: int = 16384
+
+/// Current time as Unix seconds.
+fn nowSeconds() -> int {
+    unixMillis() / 1000
+}
+
+fn normalizeAlgorithm(algorithm: string) -> string {
+    let value = algorithm.trim().toUpper()
+    if (value == "HS256" || value == "HS384" || value == "HS512") {
+        return value
+    }
+    throw "jwt: unsupported algorithm '" + algorithm + "'; use HS256, HS384 or HS512"
+}
+
+fn hmacFor(algorithm: string, key: List<byte>, data: List<byte>) -> List<byte> {
+    if (algorithm == "HS256") {
+        return hmacSha256(key, data)
+    }
+    if (algorithm == "HS384") {
+        return hmacSha384(key, data)
+    }
+    if (algorithm == "HS512") {
+        return hmacSha512(key, data)
+    }
+    throw "jwt: unsupported algorithm '" + algorithm + "'"
+}
+
+fn objectOf(value: Json, what: string) -> Map<string, Json> {
+    match (value) {
+        case Json.JObj(fields) -> fields
+        case _ -> {
+            throw "jwt: " + what + " must be a JSON object"
+        }
+    }
+}
+
+fn decodePart(part: string, label: string) -> List<byte> {
+    let decoded = decodeUrl(part)
+    if (let some(data) = decoded) {
+        if (len(data) > MAX_TOKEN_BYTES) {
+            throw "jwt: " + label + " exceeds the 16 KiB limit"
+        }
+        return data
+    }
+    throw "jwt: " + label + " is not valid base64url"
+}
+
+fn splitToken(token: string) -> List<string> {
+    if (len(token) == 0) {
+        throw "jwt: token is empty"
+    }
+    if (len(token) > MAX_TOKEN_BYTES) {
+        throw "jwt: token exceeds the 16 KiB limit"
+    }
+    for (b in bytes(token)) {
+        if ((b as int) == 0) {
+            throw "jwt: token must not contain a NUL byte"
+        }
+    }
+    let parts = token.split(".")
+    if (len(parts) != 3) {
+        throw "jwt: token must have exactly three dot-separated parts"
+    }
+    for (part in parts) {
+        if (part == "") {
+            throw "jwt: token has an empty part"
+        }
+    }
+    parts
+}
+
+fn numericValue(fields: Map<string, Json>, name: string) -> int {
+    match (fields.get(name)) {
+        case some(Json.JNum(n)) -> n as int
+        case _ -> 0
+    }
+}
+
+fn requireNumberClaim(fields: Map<string, Json>, name: string) {
+    if (!fields.has(name)) {
+        return
+    }
+    match (fields.get(name)) {
+        case some(Json.JNum(_)) -> {}
+        case _ -> {
+            throw "jwt: claim '" + name + "' must be a number"
+        }
+    }
+}
+
+/// Sign a claims object with an HMAC key.
+///
+/// `claims` must be a JSON object. `algorithm` is one of HS256, HS384, HS512.
+fn sign(claims: Json, key: List<byte>, algorithm: string) -> string {
+    let alg = normalizeAlgorithm(algorithm)
+    if (len(key) == 0) {
+        throw "jwt: the signing key must not be empty"
+    }
+    match (claims) {
+        case Json.JObj(_) -> {}
+        case _ -> {
+            throw "jwt: claims must be a JSON object"
+        }
+    }
+    let headerFields = Map<string, Json>()
+    headerFields["alg"] = Json.JStr(alg)
+    headerFields["typ"] = Json.JStr("JWT")
+    let headerPart = encodeUrl(bytes(stringify(Json.JObj(headerFields))))
+    let payloadPart = encodeUrl(bytes(stringify(claims)))
+    let signingInput = headerPart + "." + payloadPart
+    let signature = hmacFor(alg, key, bytes(signingInput))
+    signingInput + "." + encodeUrl(signature)
+}
+
+/// Verify a token at an explicit time and return its claims object.
+///
+/// Throws on any structural, algorithm, signature or time-claim problem. The
+/// algorithm is supplied by the caller and must match the header exactly.
+fn verifyAt(token: string, key: List<byte>, algorithm: string, now: int, leeway: int) -> Json {
+    let alg = normalizeAlgorithm(algorithm)
+    if (len(key) == 0) {
+        throw "jwt: the signing key must not be empty"
+    }
+    let parts = splitToken(token)
+    let headerValue = parse(str(decodePart(parts[0], "header")))
+    if (let none = headerValue) {
+        throw "jwt: header is not valid JSON"
+    }
+    var headerFields = Map<string, Json>()
+    if (let some(value) = headerValue) {
+        headerFields = objectOf(value, "header")
+    }
+    var headerAlg = ""
+    match (headerFields.get("alg")) {
+        case some(Json.JStr(s)) -> {
+            headerAlg = s
+        }
+        case _ -> {
+            throw "jwt: header has no alg string"
+        }
+    }
+    if (headerAlg != alg) {
+        throw "jwt: token algorithm '" + headerAlg + "' does not match the expected '" + alg + "'"
+    }
+    if (headerFields.has("typ")) {
+        match (headerFields.get("typ")) {
+            case some(Json.JStr(s)) -> {
+                if (s.toUpper() != "JWT") {
+                    throw "jwt: unsupported token type '" + s + "'"
+                }
+            }
+            case _ -> {
+            throw "jwt: header typ must be a string"
+        }
+        }
+    }
+    let expected = hmacFor(alg, key, bytes(parts[0] + "." + parts[1]))
+    let given = decodePart(parts[2], "signature")
+    if (len(given) != len(expected)) {
+        throw "jwt: signature has the wrong length"
+    }
+    if (!constantTimeEquals(given, expected)) {
+        throw "jwt: signature does not verify"
+    }
+    let payloadValue = parse(str(decodePart(parts[1], "payload")))
+    if (let none = payloadValue) {
+        throw "jwt: payload is not valid JSON"
+    }
+    var payloadFields = Map<string, Json>()
+    if (let some(value) = payloadValue) {
+        payloadFields = objectOf(value, "payload")
+    }
+    requireNumberClaim(payloadFields, "exp")
+    requireNumberClaim(payloadFields, "nbf")
+    let safeLeeway = if (leeway > 0) { leeway } else { 0 }
+    if (payloadFields.has("exp")) {
+        let expiry = numericValue(payloadFields, "exp")
+        if (now > expiry + safeLeeway) {
+            throw "jwt: token expired"
+        }
+    }
+    if (payloadFields.has("nbf")) {
+        let notBefore = numericValue(payloadFields, "nbf")
+        if (now + safeLeeway < notBefore) {
+            throw "jwt: token is not valid yet"
+        }
+    }
+    Json.JObj(payloadFields)
+}
+
+/// Verify a token against the current clock with no leeway.
+fn verify(token: string, key: List<byte>, algorithm: string) -> Json {
+    verifyAt(token, key, algorithm, nowSeconds(), 0)
+}
+
+/// Non-throwing form of `verifyAt`. Any failure is `none`.
+fn tryVerifyAt(token: string, key: List<byte>, algorithm: string, now: int, leeway: int) -> Json? {
+    var result: Json? = none
+    try {
+        result = verifyAt(token, key, algorithm, now, leeway)
+    } catch (e) {
+        result = none
+    }
+    result
+}
+
+/// Decode the payload without checking the signature, decoding rules or time.
+///
+/// Use this only to display a token you already trust, or to read a `kid`
+/// hint. A value from here must never authorise anything: anyone can craft the
+/// payload of an unsigned token.
+fn payloadOf(token: string) -> Json? {
+    var result: Json? = none
+    try {
+        let parts = splitToken(token)
+        let parsed = parse(str(decodePart(parts[1], "payload")))
+        if (let some(value) = parsed) {
+            match (value) {
+                case Json.JObj(fields) -> {
+                    result = Json.JObj(fields)
+                }
+                case _ -> {
+                    result = none
+                }
+            }
+        }
+    } catch (e) {
+        result = none
+    }
+    result
+}
+
+/// Read one claim from a verified payload.
+fn claim(payload: Json, name: string) -> Json? {
+    match (payload) {
+        case Json.JObj(fields) -> fields.get(name)
+        case _ -> none
+    }
+}
+
+/// Whether `iss` equals `expected`.
+fn issuerIs(payload: Json, expected: string) -> bool {
+    match (claim(payload, "iss")) {
+        case some(Json.JStr(s)) -> s == expected
+        case _ -> false
+    }
+}
+
+/// Whether `aud` is `expected`, as a string or as one entry of an array.
+fn audienceIs(payload: Json, expected: string) -> bool {
+    match (claim(payload, "aud")) {
+        case some(Json.JStr(s)) -> s == expected
+        case some(Json.JArr(items)) -> {
+            var found = false
+            for (item in items) {
+                match (item) {
+                    case Json.JStr(s) -> {
+                        if (s == expected) {
+                            found = true
+                        }
+                    }
+                    case _ -> {}
+                }
+            }
+            found
+        }
+        case _ -> false
+    }
+}

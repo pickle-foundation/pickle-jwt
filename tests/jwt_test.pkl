@@ -1,0 +1,216 @@
+module tests.jwt_test
+
+import { sign, verify, verifyAt, tryVerifyAt, payloadOf, claim, issuerIs, audienceIs } from pickle_jwt
+import { encodeUrl } from std.encoding.base64
+import { hmacSha256 } from std.crypto
+import { Json, parse } from std.json
+
+const KEY: string = "your-256-bit-secret"
+
+/// The canonical jwt.io example token (HS256, same key).
+const REFERENCE: string = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+
+fn b64(text: string) -> string {
+    encodeUrl(bytes(text))
+}
+
+/// Build an HS256 token for an arbitrary payload text.
+fn makeToken(payloadJson: string, keyText: string) -> string {
+    let header = "{{\"alg\":\"HS256\",\"typ\":\"JWT\"}}"
+    let input = b64(header) + "." + b64(payloadJson)
+    input + "." + encodeUrl(hmacSha256(bytes(keyText), bytes(input)))
+}
+
+fn accepts(token: string, keyText: string, algorithm: string, now: int, leeway: int) -> bool {
+    var ok = false
+    try {
+        let _ = verifyAt(token, bytes(keyText), algorithm, now, leeway)
+        ok = true
+    } catch (e) {
+        ok = false
+    }
+    ok
+}
+
+fn claimsOf(text: string) -> Json {
+    parse(text).unwrapOr(Json.JNull)
+}
+
+test fn verifies_reference_vector() {
+    let payload = verify(REFERENCE, bytes(KEY), "HS256")
+    match (claim(payload, "sub")) {
+        case some(Json.JStr(s)) -> expect(s).toBe("1234567890")
+        case _ -> expect(false).toBe(true)
+    }
+    match (claim(payload, "name")) {
+        case some(Json.JStr(s)) -> expect(s).toBe("John Doe")
+        case _ -> expect(false).toBe(true)
+    }
+}
+
+test fn signs_and_verifies_roundtrip() {
+    let claims = claimsOf("{{\"sub\":\"user-1\",\"role\":\"admin\"}}")
+    let token = sign(claims, bytes(KEY), "HS256")
+    let payload = verify(token, bytes(KEY), "HS256")
+    match (claim(payload, "sub")) {
+        case some(Json.JStr(s)) -> expect(s).toBe("user-1")
+        case _ -> expect(false).toBe(true)
+    }
+}
+
+test fn supports_all_hmac_algorithms() {
+    let claims = claimsOf("{{\"sub\":\"user-1\"}}")
+    for (algorithm in ["HS256", "HS384", "HS512"]) {
+        let token = sign(claims, bytes(KEY), algorithm)
+        expect(accepts(token, KEY, algorithm, 0, 0)).toBe(true)
+    }
+}
+
+test fn rejects_tampered_payload() {
+    let parts = REFERENCE.split(".")
+    let forged = b64("{{\"sub\":\"admin\",\"name\":\"John Doe\",\"iat\":1516239022}}")
+    let token = parts[0] + "." + forged + "." + parts[2]
+    expect(accepts(token, KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_wrong_key() {
+    expect(accepts(REFERENCE, "another-key", "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_algorithm_mismatch() {
+    expect(accepts(REFERENCE, KEY, "HS384", 0, 0)).toBe(false)
+    expect(accepts(REFERENCE, KEY, "HS512", 0, 0)).toBe(false)
+}
+
+test fn rejects_none_algorithm() {
+    let header = b64("{{\"alg\":\"none\",\"typ\":\"JWT\"}}")
+    let payload = b64("{{\"sub\":\"admin\"}}")
+    let token = header + "." + payload + "." + b64("")
+    expect(accepts(token, KEY, "HS256", 0, 0)).toBe(false)
+    // A "none" token with a real signature still fails the algorithm check.
+    let signedNone = header + "." + payload + "." + encodeUrl(bytes("signature"))
+    expect(accepts(signedNone, KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_unsupported_algorithm() {
+    var caught = false
+    try {
+        let _ = sign(claimsOf("{{\"sub\":\"a\"}}"), bytes(KEY), "RS256")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn rejects_expired_token() {
+    let token = makeToken("{{\"sub\":\"a\",\"exp\":1000}}", KEY)
+    expect(accepts(token, KEY, "HS256", 2000, 0)).toBe(false)
+    expect(accepts(token, KEY, "HS256", 900, 0)).toBe(true)
+}
+
+test fn accepts_expired_token_within_leeway() {
+    let token = makeToken("{{\"sub\":\"a\",\"exp\":1000}}", KEY)
+    expect(accepts(token, KEY, "HS256", 1005, 10)).toBe(true)
+    expect(accepts(token, KEY, "HS256", 1011, 10)).toBe(false)
+}
+
+test fn rejects_not_yet_valid_token() {
+    let token = makeToken("{{\"sub\":\"a\",\"nbf\":2000}}", KEY)
+    expect(accepts(token, KEY, "HS256", 1000, 0)).toBe(false)
+    expect(accepts(token, KEY, "HS256", 2000, 0)).toBe(true)
+    expect(accepts(token, KEY, "HS256", 1995, 10)).toBe(true)
+}
+
+test fn rejects_malformed_tokens() {
+    expect(accepts("", KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts("a.b", KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts("a.b.c.d", KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts("..", KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts("a.b.", KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts("!!!.@@@.###", KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_non_object_payload() {
+    let token = makeToken("[1,2,3]", KEY)
+    expect(accepts(token, KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_non_numeric_time_claims() {
+    expect(accepts(makeToken("{{\"exp\":\"soon\"}}", KEY), KEY, "HS256", 0, 0)).toBe(false)
+    expect(accepts(makeToken("{{\"nbf\":\"later\"}}", KEY), KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_oversized_token() {
+    var big = ""
+    var i = 0
+    while (i < 20000) {
+        big = big + "a"
+        i = i + 1
+    }
+    expect(accepts(big, KEY, "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_empty_key() {
+    var caught = false
+    try {
+        let _ = sign(claimsOf("{{\"sub\":\"a\"}}"), bytes(""), "HS256")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+    expect(accepts(REFERENCE, "", "HS256", 0, 0)).toBe(false)
+}
+
+test fn rejects_non_object_claims_on_sign() {
+    var caught = false
+    try {
+        let _ = sign(Json.JArr([]), bytes(KEY), "HS256")
+    } catch (e) {
+        caught = true
+    }
+    expect(caught).toBe(true)
+}
+
+test fn issuer_and_audience_helpers() {
+    let payload = verify(makeToken("{{\"iss\":\"brine\",\"aud\":[\"api\",\"web\"]}}", KEY), bytes(KEY), "HS256")
+    expect(issuerIs(payload, "brine")).toBe(true)
+    expect(issuerIs(payload, "other")).toBe(false)
+    expect(audienceIs(payload, "api")).toBe(true)
+    expect(audienceIs(payload, "web")).toBe(true)
+    expect(audienceIs(payload, "mobile")).toBe(false)
+    let single = verify(makeToken("{{\"aud\":\"api\"}}", KEY), bytes(KEY), "HS256")
+    expect(audienceIs(single, "api")).toBe(true)
+    expect(audienceIs(single, "web")).toBe(false)
+}
+
+test fn try_verify_is_non_throwing() {
+    var good = false
+    match (tryVerifyAt(REFERENCE, bytes(KEY), "HS256", 0, 0)) {
+        case some(_) -> { good = true }
+        case none -> { good = false }
+    }
+    expect(good).toBe(true)
+    var bad = false
+    match (tryVerifyAt(REFERENCE, bytes("nope"), "HS256", 0, 0)) {
+        case some(_) -> { bad = true }
+        case none -> { bad = false }
+    }
+    expect(bad).toBe(false)
+}
+
+test fn payload_of_does_not_verify() {
+    let payload = payloadOf(REFERENCE)
+    match (payload) {
+        case some(value) -> {
+            match (claim(value, "sub")) {
+                case some(Json.JStr(s)) -> expect(s).toBe("1234567890")
+                case _ -> expect(false).toBe(true)
+            }
+        }
+        case none -> expect(false).toBe(true)
+    }
+    match (payloadOf("not-a-token")) {
+        case some(_) -> expect(false).toBe(true)
+        case none -> expect(true).toBe(true)
+    }
+}
